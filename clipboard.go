@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -82,4 +83,22 @@ func cliphistDelete(rawLine string) error {
 	cmd := exec.Command("cliphist", "delete")
 	cmd.Stdin = strings.NewReader(rawLine)
 	return cmd.Run()
+}
+
+func cliphistStore(data []byte) error {
+	cmd := exec.Command("cliphist", "store")
+	cmd.Stdin = bytes.NewReader(data)
+	return cmd.Run()
+}
+
+type cliphistOps struct {
+	list   func() ([]ClipEntry, error)
+	decode func(string) ([]byte, error)
+	store  func([]byte) error
+}
+
+var defaultCliphistOps = cliphistOps{
+	list:   cliphistList,
+	decode: cliphistDecode,
+	store:  cliphistStore,
 }

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,15 +28,16 @@ type model struct {
 	pendingPaste string
 	status       string
 	imageShown   bool
-	fullPreview bool // full-screen image preview mode
-	loaded      bool // whether initial load has completed
-	pendingExec bool // external process launching, block further execs
+	fullPreview  bool // full-screen image preview mode
+	loaded       bool // whether initial load has completed
+	pendingExec  bool // external process launching, block further execs
 }
 
 // Messages
 type statusClearMsg struct{}
 type imageShownMsg struct{}
 type entriesLoadedMsg struct{ entries []ClipEntry }
+type annotationFailedMsg string
 
 func newModel(entries []ClipEntry, meta *MetadataStore, source SourceWindow) model {
 	m := model{
@@ -155,58 +158,57 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case imageShownMsg:
 		return m, nil
 
+	case annotationFailedMsg:
+		m.pendingExec = false
+		m.status = string(msg)
+		return m, tea.Batch(m.imageCmd(), tea.Tick(statusDuration, func(_ time.Time) tea.Msg {
+			return statusClearMsg{}
+		}))
+
 	case editorClosedMsg:
-		return m, tea.Batch(
-			loadEntriesCmd,
-			tea.Tick(300*time.Millisecond, func(_ time.Time) tea.Msg {
-				return execCooldownMsg{}
-			}),
-		)
+		cooldown := tea.Tick(300*time.Millisecond, func(_ time.Time) tea.Msg {
+			return execCooldownMsg{}
+		})
+		if msg.entries != nil {
+			m.applyLoadedEntries(msg.entries, msg.selectID)
+			cmds := []tea.Cmd{m.imageCmd(), cooldown}
+			if msg.status != "" {
+				m.status = msg.status
+				cmds = append(cmds, tea.Tick(statusDuration, func(_ time.Time) tea.Msg {
+					return statusClearMsg{}
+				}))
+			}
+			return m, tea.Batch(cmds...)
+		}
+		return m, tea.Batch(loadEntriesCmd, cooldown)
 
 	case execCooldownMsg:
 		m.pendingExec = false
 		return m, nil
 
 	case entriesLoadedMsg:
-		// Merge new entries without disrupting user's position
-		selectedID := ""
-		if e := m.selectedEntry(); e != nil {
-			selectedID = e.ID
-		}
-
-		clipEntries := msg.entries
-		if clipEntries == nil {
-			clipEntries = []ClipEntry{}
-		}
-		m.snippets = loadSnippets()
-		m.entries = append(m.snippets.toClipEntries(), clipEntries...)
-		m.loaded = true
-		m.reconcileMeta()
-		m.applyFilter()
-
-		// Restore cursor to same entry if still present
-		if selectedID != "" {
-			for i, e := range m.filtered {
-				if e.ID == selectedID {
-					m.cursor = i
-					break
-				}
-			}
-		} else {
-			for i, e := range m.filtered {
-				if !e.IsSaved {
-					m.cursor = i
-					break
-				}
-			}
-		}
-		m.prevCursor = -1
+		m.applyLoadedEntries(msg.entries, "")
 		return m, m.imageCmd()
 
 	case tea.KeyMsg:
+		action := classifyKey(msg)
+		if action == keyEditImage {
+			if m.pendingExec {
+				return m, nil
+			}
+			entry := m.selectedEntry()
+			if entry == nil || !entry.IsImage {
+				return m, func() tea.Msg { return annotationFailedMsg("Select an image to annotate") }
+			}
+			m.pendingExec = true
+			m.fullPreview = false
+			clearKittyImages()
+			return m, openInImageEditor(*entry, m.snippets)
+		}
+
 		// Full preview mode: arrows cycle images, Enter pastes, other keys exit
 		if m.fullPreview {
-			if classifyKey(msg) == keyPaste {
+			if action == keyPaste {
 				if e := m.selectedEntry(); e != nil {
 					clearKittyImages()
 					m.pendingPaste = e.RawLine
@@ -251,7 +253,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.imageCmd()
 		}
 
-		action := classifyKey(msg)
 		switch action {
 		case keyQuit:
 			if m.searchInput != "" {
@@ -367,12 +368,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 
-		case keyEditImage:
-			if e := m.selectedEntry(); e != nil && e.IsImage && !m.pendingExec {
-				m.pendingExec = true
-				return m, openInSatty(*e, m.snippets)
-			}
-
 		case keyRefresh:
 			return m, loadEntriesCmd
 
@@ -473,7 +468,7 @@ func (m model) View() string {
 	}
 
 	if m.fullPreview {
-		hint := dimStyle().Render("↑↓ cycle · Enter paste · Ctrl+N copy · any key to close")
+		hint := dimStyle().Render("↑↓ cycle · Enter paste · Ctrl+E annotate · Esc close")
 		return "\x1b[?25l" + lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Bottom, hint)
 	}
 
@@ -528,6 +523,9 @@ func (m model) renderSearchBar(width int) string {
 		text += dimStyle().Render(fmt.Sprintf(" %d results", count))
 	} else {
 		text = dimStyle().Render("Type to search…")
+	}
+	if m.status != "" {
+		text += "  " + accentStyle().Render(m.status)
 	}
 	inner := prompt + text
 	box := lipgloss.NewStyle().
@@ -744,30 +742,249 @@ func openInEditor(e ClipEntry, snippets *SnippetStore) tea.Cmd {
 	})
 }
 
-type editorClosedMsg struct{}
+type editorClosedMsg struct {
+	entries  []ClipEntry
+	selectID string
+	status   string
+}
 type execCooldownMsg struct{}
 
-func openInSatty(e ClipEntry, snippets *SnippetStore) tea.Cmd {
+const (
+	// Satty's default GTK clipboard dies immediately under --early-exit=all on Wayland.
+	// Hand off to wl-copy so clipboard ownership persists after Satty exits, and record
+	// the copied PNG so Yoink can wait for cliphist.service (or store as fallback).
+	sattyCopyCommand  = `cat > "$YOINK_COPY_OUT.tmp" && { wl-copy --type image/png < "$YOINK_COPY_OUT.tmp" >/dev/null 2>&1; rc=$?; mv "$YOINK_COPY_OUT.tmp" "$YOINK_COPY_OUT"; exit "$rc"; }`
+	sattyCopyFileWait = 500 * time.Millisecond
+	sattyCliphistWait = 1500 * time.Millisecond
+	sattyPollInterval = 25 * time.Millisecond
+)
+
+func (m *model) findFilteredIndex(id string) int {
+	for i, e := range m.filtered {
+		if e.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *model) applyLoadedEntries(clipEntries []ClipEntry, preferID string) {
+	// Merge new entries without disrupting user's position unless preferID is set
+	selectedID := ""
+	if e := m.selectedEntry(); e != nil {
+		selectedID = e.ID
+	}
+
+	if clipEntries == nil {
+		clipEntries = []ClipEntry{}
+	}
+	m.snippets = loadSnippets()
+	m.entries = append(m.snippets.toClipEntries(), clipEntries...)
+	m.loaded = true
+	m.reconcileMeta()
+	m.applyFilter()
+
+	if preferID != "" {
+		if idx := m.findFilteredIndex(preferID); idx >= 0 {
+			m.cursor = idx
+			m.prevCursor = -1
+			return
+		}
+		if m.searchInput != "" {
+			m.searchInput = ""
+			m.applyFilter()
+			if idx := m.findFilteredIndex(preferID); idx >= 0 {
+				m.cursor = idx
+				m.prevCursor = -1
+				return
+			}
+		}
+	}
+
+	// Restore cursor to same entry if still present
+	if selectedID != "" {
+		if idx := m.findFilteredIndex(selectedID); idx >= 0 {
+			m.cursor = idx
+		}
+	} else {
+		for i, e := range m.filtered {
+			if !e.IsSaved {
+				m.cursor = i
+				break
+			}
+		}
+	}
+	m.prevCursor = -1
+}
+
+func latestCliphistID(ops cliphistOps) string {
+	entries, err := ops.list()
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	return entries[0].ID
+}
+
+func readSattyCopyOutput(copyOutPath string, wait time.Duration, step time.Duration) []byte {
+	if data, err := os.ReadFile(copyOutPath); err == nil && len(data) > 0 {
+		return data
+	}
+	if _, err := os.Stat(copyOutPath + ".tmp"); err != nil {
+		return nil
+	}
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(copyOutPath); err == nil && len(data) > 0 {
+			return data
+		}
+		time.Sleep(step)
+	}
+	if data, err := os.ReadFile(copyOutPath); err == nil && len(data) > 0 {
+		return data
+	}
+	return nil
+}
+
+func findMatchingImageEntry(entries []ClipEntry, prevTopID string, copiedData []byte, requireNewID bool, ops cliphistOps) (string, bool) {
+	limit := min(3, len(entries))
+	for i := 0; i < limit; i++ {
+		e := entries[i]
+		if !e.IsImage {
+			continue
+		}
+		if requireNewID && prevTopID != "" && e.ID == prevTopID {
+			continue
+		}
+		decoded, err := ops.decode(e.RawLine)
+		if err == nil && bytes.Equal(decoded, copiedData) {
+			return e.ID, true
+		}
+	}
+	return "", false
+}
+
+func syncCopiedImageToCliphist(copiedData []byte, prevTopID string, ops cliphistOps, wait time.Duration, step time.Duration) ([]ClipEntry, string) {
+	var entries []ClipEntry
+	var err error
+	deadline := time.Now().Add(wait)
+	for {
+		entries, err = ops.list()
+		if err == nil {
+			if id, ok := findMatchingImageEntry(entries, prevTopID, copiedData, true, ops); ok {
+				return entries, id
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(step)
+	}
+
+	if err == nil {
+		if id, ok := findMatchingImageEntry(entries, prevTopID, copiedData, false, ops); ok {
+			return entries, id
+		}
+	}
+
+	// Fallback if cliphist.service isn't running or missed the clipboard event.
+	if storeErr := ops.store(copiedData); storeErr == nil {
+		if storedEntries, listErr := ops.list(); listErr == nil {
+			if id, ok := findMatchingImageEntry(storedEntries, prevTopID, copiedData, false, ops); ok {
+				return storedEntries, id
+			}
+			if len(storedEntries) > 0 {
+				return storedEntries, storedEntries[0].ID
+			}
+			return storedEntries, ""
+		}
+	}
+
+	return entries, ""
+}
+
+func sattyEditorClosed(err error, copyOutPath, prevTopID string, ops cliphistOps) tea.Msg {
+	copiedData := readSattyCopyOutput(copyOutPath, sattyCopyFileWait, sattyPollInterval)
+	if len(copiedData) > 0 {
+		entries, newID := syncCopiedImageToCliphist(copiedData, prevTopID, ops, sattyCliphistWait, sattyPollInterval)
+		status := ""
+		if newID != "" {
+			status = "Saved to history"
+		}
+		return editorClosedMsg{
+			entries:  entries,
+			selectID: newID,
+			status:   status,
+		}
+	}
+	return imageEditorClosed(err)
+}
+
+func openInImageEditor(e ClipEntry, snippets *SnippetStore) tea.Cmd {
+	fail := func(message string) tea.Cmd {
+		return func() tea.Msg { return annotationFailedMsg(message) }
+	}
+
 	data, err := decodeEntry(e, snippets)
 	if err != nil || len(data) == 0 {
-		return nil
+		return fail("Unable to read the selected image")
 	}
 
-	tmp, err := os.CreateTemp("", "yoink-*.png")
+	if satty, err := exec.LookPath("satty"); err == nil {
+		tmpDir, err := os.MkdirTemp("", "yoink-annotation-*")
+		if err != nil {
+			return fail("Unable to prepare the image for annotation")
+		}
+		copyOutPath := filepath.Join(tmpDir, "copied.png")
+		prevTopID := latestCliphistID(defaultCliphistOps)
+
+		cmd := exec.Command(
+			satty,
+			"--app-id=com.fjordnode.yoink.satty",
+			"--filename", "-",
+			"--copy-command", sattyCopyCommand,
+			"--early-exit=all",
+		)
+		cmd.Stdin = bytes.NewReader(data)
+		cmd.Env = append(os.Environ(), "YOINK_COPY_OUT="+copyOutPath)
+		return tea.ExecProcess(cmd, func(err error) tea.Msg {
+			defer os.RemoveAll(tmpDir)
+			return sattyEditorClosed(err, copyOutPath, prevTopID, defaultCliphistOps)
+		})
+	}
+
+	omasnap, err := exec.LookPath("omasnap")
 	if err != nil {
-		return nil
+		return fail("Satty or Omasnap is required to annotate")
 	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	tmp, err := os.CreateTemp("", "yoink-annotation-*")
+	if err != nil {
+		return fail("Unable to prepare the image for annotation")
+	}
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil || closeErr != nil {
 		os.Remove(tmp.Name())
-		return nil
+		return fail("Unable to prepare the image for annotation")
 	}
-	tmp.Close()
 
-	c := exec.Command("sh", "-c",
-		fmt.Sprintf("satty --filename '%s' --early-exit 2>/dev/null", tmp.Name()))
-	return tea.ExecProcess(c, func(err error) tea.Msg {
+	prevTopID := latestCliphistID(defaultCliphistOps)
+	cmd := exec.Command(omasnap, "--file", tmp.Name())
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
 		os.Remove(tmp.Name())
+		if err != nil {
+			return imageEditorClosed(err)
+		}
+		entries, listErr := defaultCliphistOps.list()
+		if listErr == nil && len(entries) > 0 && entries[0].ID != prevTopID {
+			return editorClosedMsg{entries: entries, selectID: entries[0].ID}
+		}
 		return editorClosedMsg{}
 	})
+}
+
+func imageEditorClosed(err error) tea.Msg {
+	if err != nil {
+		return annotationFailedMsg("Unable to open the image editor")
+	}
+	return editorClosedMsg{}
 }
