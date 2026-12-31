@@ -98,7 +98,7 @@ func (s *SnippetStore) toClipEntries() []ClipEntry {
 	for i, sn := range s.Snippets {
 		entries[i] = ClipEntry{
 			ID:          "snippet:" + sn.ID,
-			Preview:     sn.Preview,
+			Preview:     sanitizeLine(sn.Preview),
 			IsImage:     sn.IsImage,
 			ImageFmt:    sn.ImageFmt,
 			ImageDim:    sn.ImageDim,

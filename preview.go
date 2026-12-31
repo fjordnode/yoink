@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/muesli/reflow/wordwrap"
 	"github.com/muesli/reflow/wrap"
@@ -17,7 +20,10 @@ func renderTextPreview(entry ClipEntry, snippets *SnippetStore, width, height in
 		return dimStyle().Render("(decode error)")
 	}
 
-	text := string(data)
+	text := sanitizeText(string(data))
+	if width < 1 {
+		width = 1
+	}
 	if text == "" {
 		return dimStyle().Render("(empty)")
 	}
@@ -39,11 +45,47 @@ func renderTextPreview(entry ClipEntry, snippets *SnippetStore, width, height in
 // across bubbletea screen redraws.
 var lastTmpImage string
 
+var (
+	imageGen atomic.Int64 // bumped on every image redraw request
+	imageMu  sync.Mutex   // serialises direct /dev/tty image writes
+)
+
+const imageDrawDelay = 30 * time.Millisecond
+
 func cleanupTmpImage() {
 	if lastTmpImage != "" {
 		os.Remove(lastTmpImage)
 		lastTmpImage = ""
 	}
+}
+
+// imagePreviewRect returns the 1-based cell bounding box (col, row, cols, rows)
+// for rendering a kitty image without overlapping the search bar, preview
+// metadata line, or bottom keybinding hints.
+func imagePreviewRect(w, h int, full bool) (col, row, cols, rows int) {
+	if full {
+		// Top margin on row 1, hint bar on row h, 1-row gap above hints.
+		col = 2
+		row = 2
+		cols = w - 2
+		rows = h - 3
+	} else {
+		// Rows 1..3: search box, row 4: preview metadata label, row h: hints.
+		listWidth := w * 50 / 100
+		col = listWidth + 3
+		cols = w - listWidth - 3
+		if h >= 8 {
+			row = 6      // 1-row gap below metadata on row 4
+			rows = h - 7 // ends at row h-2 (1-row gap above hints on row h)
+		} else {
+			row = 5
+			rows = h - 5 // ends at row h-1 (strictly above hints on row h)
+		}
+	}
+	if cols < 1 || rows < 1 {
+		return 0, 0, 0, 0
+	}
+	return col, row, cols, rows
 }
 
 func showKittyImage(entry ClipEntry, snippets *SnippetStore, col, row, cols, rows int) {

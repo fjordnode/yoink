@@ -55,6 +55,7 @@ func parseLine(line string) ClipEntry {
 		e.ID = line
 		e.Preview = line
 	}
+	e.Preview = sanitizeLine(e.Preview)
 
 	if m := imagePattern.FindStringSubmatch(e.Preview); m != nil {
 		e.IsImage = true

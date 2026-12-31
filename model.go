@@ -11,6 +11,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type model struct {
@@ -149,6 +150,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.prevCursor = -1
+		if m.loaded {
+			return m, m.imageCmd()
+		}
 		return m, nil
 
 	case statusClearMsg:
@@ -413,6 +417,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // imageCmd returns a tea.Cmd that shows or clears the kitty image.
 func (m *model) imageCmd() tea.Cmd {
+	// Any older, not-yet-run draw/clear is now stale; cancel it so rapid
+	// navigation can't paint an old image over the current selection.
+	gen := imageGen.Add(1)
 	entry := m.selectedEntry()
 	wasImage := m.imageShown
 
@@ -425,21 +432,18 @@ func (m *model) imageCmd() tea.Cmd {
 		full := m.fullPreview
 		snips := m.snippets
 		return func() tea.Msg {
-			var col, row, cols, rows int
-			if full {
-				col = 2
-				row = 2
-				cols = w - 2
-				rows = h - 2
-			} else {
-				listWidth := w * 50 / 100
-				col = listWidth + 3
-				row = 4 // search(1) + blank(1) + newline(1) + 1-based
-				cols = w - listWidth - 2
-				rows = h - 3
+			// Let bubbletea finish writing its frame first so our direct
+			// /dev/tty escape sequences don't interleave with it.
+			time.Sleep(imageDrawDelay)
+			imageMu.Lock()
+			defer imageMu.Unlock()
+			if imageGen.Load() != gen {
+				return imageShownMsg{}
 			}
-			if rows < 1 {
-				rows = 1
+			col, row, cols, rows := imagePreviewRect(w, h, full)
+			if cols <= 0 || rows <= 0 {
+				clearKittyImages()
+				return imageShownMsg{}
 			}
 			showKittyImage(e, snips, col, row, cols, rows)
 			return imageShownMsg{}
@@ -450,6 +454,11 @@ func (m *model) imageCmd() tea.Cmd {
 	m.prevCursor = m.cursor
 	if wasImage {
 		return func() tea.Msg {
+			imageMu.Lock()
+			defer imageMu.Unlock()
+			if imageGen.Load() != gen {
+				return imageShownMsg{}
+			}
 			clearKittyImages()
 			return imageShownMsg{}
 		}
@@ -483,7 +492,7 @@ func (m model) View() string {
 
 	searchBar := m.renderSearchBar(m.width)
 	listView := m.renderList(listWidth, contentHeight)
-	previewView := m.renderPreview(previewWidth, contentHeight)
+	previewView := m.renderPreview(previewWidth-2, contentHeight)
 
 	previewView = padToHeight(previewView, contentHeight)
 	previewRendered := previewBorderStyle().Width(previewWidth).Render(previewView)
@@ -564,9 +573,10 @@ func (m model) renderList(width, height int) string {
 		if maxLen < 10 {
 			maxLen = 10
 		}
-		previewRunes := []rune(preview)
-		if len(previewRunes) > maxLen {
-			preview = string(previewRunes[:maxLen-1]) + "…"
+		// Truncate by display width, not rune count: wide (CJK/emoji) glyphs
+		// would otherwise overflow the column and wrap into the next row.
+		if ansi.StringWidth(preview) > maxLen {
+			preview = ansi.Truncate(preview, maxLen, "…")
 		}
 
 		highlighted := highlightMatches(preview, m.matchIndices[i], entry.IsImage)
